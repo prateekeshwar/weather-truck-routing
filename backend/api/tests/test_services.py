@@ -202,12 +202,21 @@ def feature(label, lon, lat):
 
 def test_search_places_parses_lon_lat_order():
     def handler(req):
-        assert req.url.params["country"] == "us" and req.url.params["q"] == "dallas"
+        assert "country" not in req.url.params and req.url.params["q"] == "dallas"
         return httpx.Response(200, json={"features": [feature("Dallas, Texas, United States", -96.797, 32.7767)]})
 
     out = search_places("dallas", "tok", client=client_for(handler))
     assert out[0].lon == -96.797 and out[0].lat == 32.7767
     assert out[0].label.startswith("Dallas")
+
+
+def test_search_places_supports_optional_country_filter():
+    def handler(req):
+        assert req.url.params["country"] == "us" and req.url.params["q"] == "dallas"
+        return httpx.Response(200, json={"features": [feature("Dallas, Texas, United States", -96.797, 32.7767)]})
+
+    out = search_places("dallas", "tok", client=client_for(handler), country="us")
+    assert len(out) == 1
 
 
 def test_search_short_query_makes_no_request():

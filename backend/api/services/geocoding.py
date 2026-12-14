@@ -49,7 +49,7 @@ def search_places(
     token: str,
     *,
     client: Optional[httpx.Client] = None,
-    country: str = "us",
+    country: str = "",
     limit: int = 5,
     autocomplete: bool = True,
 ) -> list[Place]:

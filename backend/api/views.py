@@ -2,6 +2,19 @@ import httpx
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
+from django.conf import settings
+from django.core.cache import cache
+from rest_framework import status
+
+from api.serializers import AnalyzeRequestSerializer
+from api.services.analysis import analyze_trip
+from api.services.directions import DirectionsError
+from api.services.geocoding import GeocodingError, search_places
+from api.services.weather import WeatherError
+from api.services.heatmap import heatmap_for_trip
+
+SERVICE_ERRORS = (DirectionsError, GeocodingError, WeatherError)
+
 
 @api_view(["GET"])
 def health(request):
@@ -38,3 +51,48 @@ def sample_weather(request):
         )
     ]
     return Response({"lat": lat, "lon": lon, "hours": rows})
+
+
+
+@api_view(["POST"])
+def analyze(request):
+    ser = AnalyzeRequestSerializer(data=request.data)
+    ser.is_valid(raise_exception=True)          # -> 400 with per-field errors
+    d = ser.validated_data
+    try:
+        result = analyze_trip(
+            d["origin"], d["destination"], d["departure_time"],
+            d["load_weight_lb"], int(d["interval_miles"]),
+            token=settings.MAPBOX_TOKEN,
+            truck_factor=settings.TRUCK_SPEED_FACTOR,
+            cache=cache,
+        )
+    except SERVICE_ERRORS as exc:
+        return Response({"error": exc.message}, status=exc.status)
+    return Response(result)
+
+
+@api_view(["GET"])
+def geocode(request):
+    q = request.query_params.get("q", "")
+    try:
+        places = search_places(q, settings.MAPBOX_TOKEN)
+    except GeocodingError as exc:
+        return Response({"error": exc.message}, status=exc.status)
+    return Response({"results": [p.as_dict() for p in places]})
+
+@api_view(["POST"])
+def heatmap(request):
+    ser = AnalyzeRequestSerializer(data=request.data)   # same body as analyze; interval is ignored
+    ser.is_valid(raise_exception=True)
+    d = ser.validated_data
+    try:
+        result = heatmap_for_trip(
+            d["origin"], d["destination"], d["departure_time"], d["load_weight_lb"],
+            token=settings.MAPBOX_TOKEN,
+            truck_factor=settings.TRUCK_SPEED_FACTOR,
+            cache=cache,
+        )
+    except SERVICE_ERRORS as exc:
+        return Response({"error": exc.message}, status=exc.status)
+    return Response(result)
