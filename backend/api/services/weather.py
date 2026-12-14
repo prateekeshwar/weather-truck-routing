@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
@@ -25,8 +26,9 @@ log = logging.getLogger(__name__)
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY_VARS = "wind_speed_10m,rain,showers,snowfall"
 CHUNK_SIZE = 40            # coordinates per request (keeps URLs short)
-TIMEOUT_S = 20.0
+TIMEOUT_S = 10.0
 MAX_ATTEMPTS = 3
+MAX_CHUNK_WORKERS = 3
 CACHE_TTL_S = 30 * 60
 COORD_DECIMALS = 2         # ~1.1 km grid; neighbouring checkpoints share cache entries
 
@@ -133,6 +135,11 @@ def _get_with_retry(client: httpx.Client, params: dict, sleep=time.sleep) -> Any
             resp = client.get(FORECAST_URL, params=params)
             if resp.status_code == 200:
                 return resp.json()
+            if resp.status_code == 429:   # retrying immediately worsens rate-limit throttling
+                raise WeatherError(
+                    "Weather provider rate limit reached, please wait a moment and try again",
+                    status=429,
+                )
             if resp.status_code == 400:   # our request is wrong; retrying won't help
                 raise WeatherError(f"Weather provider rejected the request: {resp.text[:200]}")
             last = WeatherError(f"Weather provider returned HTTP {resp.status_code}")
@@ -141,6 +148,31 @@ def _get_with_retry(client: httpx.Client, params: dict, sleep=time.sleep) -> Any
         if attempt < MAX_ATTEMPTS - 1:
             sleep(0.5 * (3 ** attempt))   # 0.5s, 1.5s
     raise WeatherError(f"Weather provider unavailable: {last}")
+
+
+def _fetch_chunk(
+    client: httpx.Client,
+    chunk: list[tuple],
+    s_date: str,
+    e_date: str,
+    sleep,
+) -> dict[tuple, Series]:
+    params = {
+        "latitude": ",".join(f"{k[1]:.{COORD_DECIMALS}f}" for k in chunk),
+        "longitude": ",".join(f"{k[0]:.{COORD_DECIMALS}f}" for k in chunk),
+        "hourly": HOURLY_VARS,
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "timeformat": "unixtime",
+        "timezone": "GMT",
+        "start_date": s_date,
+        "end_date": e_date,
+    }
+    data = _get_with_retry(client, params, sleep)
+    locs = data if isinstance(data, list) else [data]
+    if len(locs) != len(chunk):
+        raise WeatherError("Weather provider returned an unexpected number of locations")
+    return {k: parse_location(loc) for k, loc in zip(chunk, locs)}
 
 
 # --------------------------------------------------------------------------
@@ -187,42 +219,49 @@ def fetch_series(
             missing.append(k)
 
     owns = client is None
-    client = client or httpx.Client(timeout=TIMEOUT_S)
+    client = client or httpx.Client(timeout=httpx.Timeout(TIMEOUT_S, connect=5.0))
+    chunks = [missing[i:i + CHUNK_SIZE] for i in range(0, len(missing), CHUNK_SIZE)]
     failures = 0
+    last_error: Optional[WeatherError] = None
+
+    def handle_result(chunk: list[tuple], parsed: dict[tuple, Series]):
+        for k, series in parsed.items():
+            results[k] = series
+            if cache is not None and series:
+                cache.set(ckey(k), series, CACHE_TTL_S)
+
+    def handle_error(chunk: list[tuple], exc: WeatherError):
+        nonlocal failures, last_error
+        if exc.status == 429:
+            raise exc
+        log.warning("Weather chunk failed: %s", exc.message)
+        last_error = exc
+        failures += len(chunk)
+        for k in chunk:
+            results[k] = None
+
     try:
-        for i in range(0, len(missing), CHUNK_SIZE):
-            chunk = missing[i:i + CHUNK_SIZE]
-            params = {
-                "latitude": ",".join(f"{k[1]:.{COORD_DECIMALS}f}" for k in chunk),
-                "longitude": ",".join(f"{k[0]:.{COORD_DECIMALS}f}" for k in chunk),
-                "hourly": HOURLY_VARS,
-                "wind_speed_unit": "mph",
-                "precipitation_unit": "inch",
-                "timeformat": "unixtime",
-                "timezone": "GMT",
-                "start_date": s_date,
-                "end_date": e_date,
-            }
-            try:
-                data = _get_with_retry(client, params, sleep)
-                locs = data if isinstance(data, list) else [data]
-                if len(locs) != len(chunk):
-                    raise WeatherError("Weather provider returned an unexpected number of locations")
-                for k, loc in zip(chunk, locs):
-                    series = parse_location(loc)
-                    results[k] = series
-                    if cache is not None and series:
-                        cache.set(ckey(k), series, CACHE_TTL_S)
-            except WeatherError as exc:
-                log.warning("Weather chunk failed: %s", exc.message)
-                failures += len(chunk)
-                for k in chunk:
-                    results[k] = None
+        if owns and len(chunks) > 1:
+            with ThreadPoolExecutor(max_workers=min(MAX_CHUNK_WORKERS, len(chunks))) as pool:
+                futs = [(c, pool.submit(_fetch_chunk, client, c, s_date, e_date, sleep)) for c in chunks]
+                for c, fut in futs:
+                    try:
+                        handle_result(c, fut.result())
+                    except WeatherError as exc:
+                        handle_error(c, exc)
+        else:
+            for c in chunks:
+                try:
+                    handle_result(c, _fetch_chunk(client, c, s_date, e_date, sleep))
+                except WeatherError as exc:
+                    handle_error(c, exc)
     finally:
         if owns:
             client.close()
 
     if missing and failures == len(missing):
+        if last_error and last_error.status == 429:
+            raise last_error
         raise WeatherError("Weather data is currently unavailable, please try again shortly")
     return [results.get(k) for k in keys]
 

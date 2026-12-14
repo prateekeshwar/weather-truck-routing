@@ -221,6 +221,19 @@ def test_provider_400_is_not_retried():
     assert n["i"] == 1
 
 
+def test_provider_429_is_not_retried_and_preserves_429_status():
+    n = {"i": 0}
+
+    def handler(req):
+        n["i"] += 1
+        return httpx.Response(429, json={"reason": "rate limit"})
+
+    pts = [(-100 + i * 0.1, 30 + i * 0.1) for i in range(50)]
+    with pytest.raises(WeatherError) as exc:
+        fetch_series(pts, T0, T0, client=client_for(handler), sleep=NOSLEEP)
+    assert exc.value.status == 429 and n["i"] == 1
+
+
 # ---------------------------------------------------------------- at ETA
 def test_weather_is_taken_at_each_checkpoints_own_eta():
     def handler(req):
